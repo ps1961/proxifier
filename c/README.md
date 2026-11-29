@@ -190,6 +190,18 @@ Socksified!** on a small program (`tests/win_target.c`) that never loads the DLL
 itself: a mock SOCKS5 server must see its connection and the program must get an
 HTTP reply back through the chain.
 
+And the graphical installer/uninstaller:
+
+```bash
+make wine-installer-test CROSS=x86_64-w64-mingw32-    # builds the installer first; needs wine64, Xvfb and mingw
+```
+
+In a throw-away Wine prefix on a virtual display it walks the wizard by control ids
+(`tests/installer_drive.c`, so any installer language works): license, components
+(Back/Next), a typed install folder, install; checks the files and the registry
+`InstallDir`, starts the installed `sockcap_gui.exe`, then runs the uninstaller
+wizard and checks the folder, the registry key and `SOCKCAP_CONFIG` are gone.
+
 ## Try it
 
 `sc_forward` is a demo driver: it listens on a local port and tunnels each
