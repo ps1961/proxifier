@@ -98,10 +98,34 @@ with `WSAEOPNOTSUPP` (failing closed rather than leaking around the proxy);
 tunnelled. **BIND is a library API only**: as in the original (`force_bind` was
 never enabled), `bind`/`listen`/`accept` in a hooked process are not redirected.
 
-### GUI
+### GUI: the "SockCap Control" window
 
-`sockcap_gui.exe` — a Win32 dialog app to edit the proxy chain and settings and
-launch a program through it. Build: `make gui CROSS=x86_64-w64-mingw32-`.
+`sockcap_gui.exe` is a Win32 app in the style of SocksCap's control window: a list
+of **profiles** — saved programs, one icon each (taken from the program's exe) —
+with the classic buttons:
+
+| Button / menu | What it does |
+|---------------|--------------|
+| **New...**    | add a profile: name, program (Browse...), arguments, working directory. An empty name is filled from the file name. |
+| **Delete**    | remove the selected profile (asks first; Delete key also works) |
+| **Change...** | edit the selected profile |
+| **Save Profiles** | write the list to disk; only enabled when something changed. Closing with unsaved changes asks. |
+| **Run Socksified!** | start the selected program with `inject.dll` loaded, so its traffic goes through the proxy chain (also: double-click, Enter) |
+| File > Proxy settings... | the proxy chain, timeout, log level and remote-DNS mode (OK saves, Cancel discards) |
+| View | Large Icons / Small Icons / List / Details; remembered |
+| Help > About | version and license |
+
+Delete, Change and Run are greyed out until a profile is selected. "Run Socksified!"
+refuses to start if no proxy server is enabled (the program would have no way out).
+
+Profiles live in `%APPDATA%\SockCap\profiles.conf` (a plain INI file, one `[profile]`
+block each; override with `SOCKCAP_PROFILES`), the proxy chain in `sockcap.conf` next to
+the exe (override with `SOCKCAP_CONFIG`). The injected DLL reads the same chain. The
+profile model is portable C (`src/sc_profiles.*`) and unit-tested on Linux.
+Build: `make gui CROSS=x86_64-w64-mingw32-`.
+
+Limits: the 64-bit build can only socksify 64-bit programs (a 32-bit target is
+reported and not started); paths are in the ANSI code page.
 
 ### Not ported (deliberately)
 
@@ -123,7 +147,7 @@ you can switch between them without `make clean`.
 ## Tests
 
 ```bash
-make test        # native only; 116 checks, no external network needed
+make test        # native only; 158 checks, no external network needed
 ```
 
 Covers base64 (RFC 4648 vectors), direct/CIDR rules, NTLM (NT response checked
@@ -150,7 +174,21 @@ sendto/recvfrom, named and connected UDP, direct UDP, and a child process
 being captured through the `CreateProcess` hook. Wine is not Windows, so this
 is strong evidence, not proof: run it (`python3 tests/win_smoke.py <dir>`) and
 try the GUI on a real Windows machine before relying on the build. The
-asynchronous `WSAAsyncSelect` path and the GUI are not covered by it.
+asynchronous `WSAAsyncSelect` path is not covered by it.
+
+The profile window has its own check:
+
+```bash
+make wine-gui-test CROSS=x86_64-w64-mingw32-    # needs wine64, Xvfb and mingw
+```
+
+It shows the real window on a virtual display (nothing appears on your desktop) and
+drives it with window messages (`tests/gui_drive.c`): New (validation, duplicate
+names, Cancel), Change, Delete with confirmation, Save Profiles, the View menu,
+closing with unsaved changes, reopening to see the file read back — and **Run
+Socksified!** on a small program (`tests/win_target.c`) that never loads the DLL
+itself: a mock SOCKS5 server must see its connection and the program must get an
+HTTP reply back through the chain.
 
 ## Try it
 

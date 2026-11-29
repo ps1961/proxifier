@@ -2,3 +2,4 @@ build/
 *.o
 *.a
 sockcap.conf
+__pycache__/

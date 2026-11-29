@@ -42,7 +42,8 @@ LIB_SRC = \
   src/sc_bind.c \
   src/sc_udp.c \
   src/sc_config.c \
-  src/sc_ntlm.c
+  src/sc_ntlm.c \
+  src/sc_profiles.c
 
 LIB_OBJ = $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 
@@ -70,7 +71,7 @@ MAKENSIS ?= makensis
 VERSION  ?= 0.1.0
 INSTALLER = $(BUILD)/SockCap-Setup-$(VERSION).exe
 
-.PHONY: all clean dll launcher gui installer test wine-test
+.PHONY: all clean dll launcher gui installer test wine-test wine-gui-test
 all: $(TOOL)
 
 # Regression tests for the portable core (native Linux build only).
@@ -94,6 +95,11 @@ $(SMOKE): tests/win_smoke.c
 WINE ?= wine64
 wine-test: $(DLL) $(SMOKE)
 	python3 -I tests/win_smoke.py $(BUILD) --wine $(WINE)
+
+# The "SockCap Control" profile window under Wine on a virtual display (needs wine64, Xvfb and mingw):
+#   make wine-gui-test CROSS=x86_64-w64-mingw32-
+wine-gui-test: $(DLL) $(GUI)
+	python3 -I tests/win_gui_check.py $(BUILD)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -132,7 +138,7 @@ $(GUI): win/gui/sockcap_gui.c win/sc_injectproc.c $(BUILD)/sockcap_gui_res.o $(L
 	@case "$(TAG)" in win) ;; *) echo "error: 'gui' needs MinGW, e.g. make gui CROSS=x86_64-w64-mingw32-"; exit 1;; esac
 	$(CC) $(CFLAGS) -Iwin -mwindows win/gui/sockcap_gui.c win/sc_injectproc.c \
 	    $(BUILD)/sockcap_gui_res.o -o $@ -L$(BUILD) -lsockcap \
-	    -lcomctl32 -lcomdlg32 -lws2_32 $(LDFLAGS)
+	    -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lws2_32 $(LDFLAGS)
 
 gui: $(GUI)
 
