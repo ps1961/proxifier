@@ -1,0 +1,62 @@
+/* sockcap_gui.rc — dialog resources for the SockCap GUI. */
+#include <windows.h>
+#include "resource.h"
+
+IDD_MAIN DIALOGEX 0, 0, 340, 230
+STYLE DS_CENTER | WS_MINIMIZEBOX | WS_CAPTION | WS_SYSMENU
+CAPTION "SockCap — proxy chain"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT           "Proxy chain (top to bottom):", -1, 8, 6, 200, 9
+    LISTBOX         IDC_LIST, 8, 18, 240, 150,
+                    LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Add...",    IDC_ADD,    256, 18, 76, 14
+    PUSHBUTTON      "Edit...",   IDC_EDIT,   256, 36, 76, 14
+    PUSHBUTTON      "Remove",    IDC_REMOVE, 256, 54, 76, 14
+    PUSHBUTTON      "Up",        IDC_UP,     256, 78, 36, 14
+    PUSHBUTTON      "Down",      IDC_DOWN,   296, 78, 36, 14
+
+    LTEXT           "Timeout (ms):", -1, 8, 176, 55, 9
+    EDITTEXT        IDC_TIMEOUT, 66, 174, 48, 12, ES_NUMBER | WS_BORDER | WS_TABSTOP
+    LTEXT           "Log level (hex):", -1, 124, 176, 55, 9
+    EDITTEXT        IDC_LOGLEVEL, 182, 174, 48, 12, WS_BORDER | WS_TABSTOP
+    LTEXT           "Remote DNS:", -1, 8, 194, 55, 9
+    COMBOBOX        IDC_RESOLVE, 66, 192, 110, 60,
+                    CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    PUSHBUTTON      "Save config",   IDC_SAVE, 188, 210, 70, 14
+    DEFPUSHBUTTON   "Run program...",IDC_RUN,  264, 210, 70, 14
+END
+
+IDD_PROXY DIALOGEX 0, 0, 220, 190
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Proxy server"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT           "Server:", -1, 8, 10, 40, 9
+    EDITTEXT        IDC_SERVER, 60, 8, 150, 12, WS_BORDER | WS_TABSTOP
+    LTEXT           "Port:", -1, 8, 28, 40, 9
+    EDITTEXT        IDC_PORT, 60, 26, 48, 12, ES_NUMBER | WS_BORDER | WS_TABSTOP
+    LTEXT           "Type:", -1, 8, 46, 40, 9
+    COMBOBOX        IDC_VERSION, 60, 44, 110, 80,
+                    CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "Enabled (in chain)", IDC_INUSE, 60, 62, 120, 10
+    AUTOCHECKBOX    "Requires authentication", IDC_AUTH, 60, 76, 120, 10
+
+    LTEXT           "Login:", -1, 8, 92, 40, 9
+    EDITTEXT        IDC_LOGIN, 60, 90, 150, 12, WS_BORDER | WS_TABSTOP
+    LTEXT           "Password:", -1, 8, 108, 40, 9
+    EDITTEXT        IDC_PASSWORD, 60, 106, 150, 12, ES_PASSWORD | WS_BORDER | WS_TABSTOP
+    LTEXT           "SOCKS4 id:", -1, 8, 124, 48, 9
+    EDITTEXT        IDC_IDENT, 60, 122, 150, 12, WS_BORDER | WS_TABSTOP
+
+    AUTOCHECKBOX    "HTTP: use NTLM", IDC_NTLM, 60, 140, 120, 10
+    LTEXT           "NTLM domain:", -1, 8, 156, 48, 9
+    EDITTEXT        IDC_DOMAIN, 60, 154, 150, 12, WS_BORDER | WS_TABSTOP
+
+    DEFPUSHBUTTON   "OK", IDOK, 104, 172, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 160, 172, 50, 14
+END
+
+/* Enable visual styles (comctl32 v6) */
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "sockcap_gui.manifest"

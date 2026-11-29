@@ -1,0 +1,40 @@
+# SockCap configuration (C port).
+# Copy to sockcap.conf and edit.
+
+[main]
+# Log categories bitmask (hex). See sc_log.h:
+#   0x04 SOCKS, 0x02 CONN, 0x08 WARN, 0x20 DEBUG, 0xFFFFFFFF ALL
+log_level   = 0x0E
+# Empty => log to stderr.
+log_file    =
+timeout_ms  = 10000
+# 0 local, 1 local-then-remote, 2 remote (hostnames sent to the last proxy)
+resolve_dns = 2
+
+# Each [proxy] block adds one hop; hops are chained top-to-bottom.
+[proxy]
+server   = 127.0.0.1
+port     = 1080
+version  = 5          ; 1=HTTP CONNECT, 4=SOCKS4/4a, 5=SOCKS5
+in_use   = 1
+auth     = 0
+login    =
+password =
+ident    =           ; SOCKS4 user id
+
+# Example second hop (disabled). Remove in_use=0 to activate a chain.
+[proxy]
+server   = proxy2.example.net
+port     = 3128
+version  = 1
+in_use   = 0
+auth     = 1
+login    = user
+password = secret
+
+# Addresses/ports that bypass the chain (connected directly).
+[direct]
+addr = 10.0.0.0/8
+addr = 192.168.0.0/16
+addr = 172.16.0.0/12
+port = 445
