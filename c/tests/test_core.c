@@ -14,6 +14,7 @@
 #include "sc_log.h"
 #include "sc_net.h"
 #include "sc_ntlm.h"
+#include "sc_profiles.h"
 #include "sc_proxy.h"
 #include "sc_udp.h"
 
@@ -620,6 +621,140 @@ static sc_chain one_hop(int port)
 
 /* --------------------------------------------------------- UDP / BIND tests */
 
+
+/* ------------------------------------------------------------- profiles */
+
+static sc_profile mkprof(const char *name, const char *path, const char *args, const char *dir)
+{
+    sc_profile p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.name, sizeof(p.name), "%s", name);
+    snprintf(p.path, sizeof(p.path), "%s", path);
+    snprintf(p.args, sizeof(p.args), "%s", args);
+    snprintf(p.workdir, sizeof(p.workdir), "%s", dir);
+    return p;
+}
+
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    fputs(text, f);
+    fclose(f);
+}
+
+static void test_profiles(void)
+{
+    sc_profiles ps, q;
+    sc_profile p;
+    char path[] = "/tmp/sockcap_prof_XXXXXX";
+    char buf[300], big[700];
+    int fd, i;
+    printf("profiles\n");
+
+    sc_profiles_init(&ps);
+    CHECK(ps.count == 0 && ps.view == SC_VIEW_LARGE);
+
+    /* add / validation / duplicates */
+    p = mkprof("  CCHAT  ", "  C:\\CChat\\cchat.exe ", " --x ", "");
+    CHECK(sc_profiles_add(&ps, &p) == 0);
+    CHECK(!strcmp(ps.items[0].name, "CCHAT") && !strcmp(ps.items[0].path, "C:\\CChat\\cchat.exe")
+          && !strcmp(ps.items[0].args, "--x"));                       /* fields are trimmed */
+    p = mkprof("cchat", "C:\\other.exe", "", "");
+    CHECK(sc_profiles_add(&ps, &p) == -2 && ps.count == 1);           /* same name, other case */
+    p = mkprof("", "C:\\a.exe", "", "");            CHECK(sc_profiles_add(&ps, &p) == -1);
+    p = mkprof("   ", "C:\\a.exe", "", "");         CHECK(sc_profiles_add(&ps, &p) == -1);
+    p = mkprof("A", "", "", "");                    CHECK(sc_profiles_add(&ps, &p) == -1);
+    p = mkprof("A\nB", "C:\\a.exe", "", "");        CHECK(sc_profiles_add(&ps, &p) == -1);   /* forged line */
+    p = mkprof("A", "C:\\a.exe", "x\r\npath = evil.exe", ""); CHECK(sc_profiles_add(&ps, &p) == -1);
+    p = mkprof("MSIMN", "C:\\Program Files\\Outlook Express\\msimn.exe", "/mailurl:x", "C:\\Work");
+    CHECK(sc_profiles_add(&ps, &p) == 1 && ps.count == 2);
+    CHECK(sc_profiles_find(&ps, "msimn") == 1 && sc_profiles_find(&ps, "nope") == -1);
+
+    /* update */
+    p = mkprof("CCHAT", "C:\\new.exe", "", "");
+    CHECK(sc_profiles_update(&ps, 0, &p) == 0 && !strcmp(ps.items[0].path, "C:\\new.exe"));
+    p = mkprof("cchat", "C:\\new.exe", "", "");                      /* only the case changes: allowed */
+    CHECK(sc_profiles_update(&ps, 0, &p) == 0 && !strcmp(ps.items[0].name, "cchat"));
+    p = mkprof("msimn", "C:\\x.exe", "", "");
+    CHECK(sc_profiles_update(&ps, 0, &p) == -2);                     /* name of another item */
+    CHECK(sc_profiles_update(&ps, 5, &p) == -1 && sc_profiles_update(&ps, -1, &p) == -1);
+
+    /* remove */
+    p = mkprof("third", "C:\\t.exe", "", "");
+    sc_profiles_add(&ps, &p);
+    CHECK(sc_profiles_remove(&ps, 0) == 0 && ps.count == 2
+          && !strcmp(ps.items[0].name, "MSIMN") && !strcmp(ps.items[1].name, "third"));
+    CHECK(sc_profiles_remove(&ps, 9) == -1 && sc_profiles_remove(&ps, -1) == -1 && ps.count == 2);
+
+    /* default name / command line */
+    sc_profile_default_name("C:\\Program Files\\CChat\\cchat.exe", buf, sizeof(buf)); CHECK(!strcmp(buf, "cchat"));
+    sc_profile_default_name("/usr/bin/foo.bar.exe", buf, sizeof(buf));               CHECK(!strcmp(buf, "foo.bar"));
+    sc_profile_default_name("noext", buf, sizeof(buf));                              CHECK(!strcmp(buf, "noext"));
+    sc_profile_default_name(".hidden", buf, sizeof(buf));                            CHECK(!strcmp(buf, ".hidden"));
+    sc_profile_default_name("C:\\dir\\", buf, sizeof(buf));                          CHECK(buf[0] == '\0');
+    sc_profile_default_name("C:\\dir\\longname.exe", buf, 5);                        CHECK(!strcmp(buf, "long"));
+    p = mkprof("x", "C:\\a b\\x.exe", "-v --k=1", "");
+    CHECK(sc_profile_cmdline(&p, buf, sizeof(buf)) > 0 && !strcmp(buf, "\"C:\\a b\\x.exe\" -v --k=1"));
+    p = mkprof("x", "C:\\x.exe", "", "");
+    CHECK(sc_profile_cmdline(&p, buf, sizeof(buf)) > 0 && !strcmp(buf, "\"C:\\x.exe\""));
+    CHECK(sc_profile_cmdline(&p, buf, 5) == 0);                      /* does not fit */
+
+    /* save / load round trip with awkward values */
+    sc_profiles_init(&ps);
+    ps.view = SC_VIEW_DETAILS;
+    p = mkprof("My App", "C:\\Program Files (x86)\\A;B #1\\app.exe", "--opt=\"a b\" -x=1 ; # tail", "D:\\data dir");
+    sc_profiles_add(&ps, &p);
+    p = mkprof("Plain", "/opt/plain", "", "");
+    sc_profiles_add(&ps, &p);
+    fd = mkstemp(path); close(fd);
+    CHECK(sc_profiles_save(&ps, path) == 0);
+    CHECK(sc_profiles_load(&q, path) == 0 && q.count == 2 && q.view == SC_VIEW_DETAILS);
+    CHECK(!strcmp(q.items[0].name, ps.items[0].name) && !strcmp(q.items[0].path, ps.items[0].path)
+          && !strcmp(q.items[0].args, ps.items[0].args) && !strcmp(q.items[0].workdir, ps.items[0].workdir));
+    CHECK(!strcmp(q.items[1].path, "/opt/plain") && q.items[1].args[0] == '\0' && q.items[1].workdir[0] == '\0');
+    { char tmpf[300]; snprintf(tmpf, sizeof(tmpf), "%s.tmp", path); CHECK(access(tmpf, F_OK) != 0); }  /* temp file gone */
+
+    for (i = 0; i < 4; ++i) {                                         /* every view survives a round trip */
+        ps.view = i; sc_profiles_save(&ps, path); sc_profiles_load(&q, path);
+        CHECK(q.view == i);
+    }
+
+    /* load: missing / hostile / sloppy files */
+    CHECK(sc_profiles_load(&q, "/nonexistent/dir/profiles.conf") == -1 && q.count == 0 && q.view == SC_VIEW_LARGE);
+    memset(big, 'a', 600); big[600] = '\0';
+    snprintf(buf, sizeof(buf), "x");
+    {
+        char text[2000];
+        snprintf(text, sizeof(text),
+            "; comment\n# comment\nstray = line outside\n"
+            "[unknown]\nname = ignored\n"
+            "[gui]\nVIEW = Small\nfuture = 1\n"
+            "[profile]\n  NAME = Good \n PATH=C:\\good.exe\nArgs =  -a  \nunknown = x\n"
+            "[profile]\nname = NoPath\n"
+            "[profile]\nname = good\npath = C:\\dupe.exe\n"
+            "[profile]\nname = Huge\npath = %s\n"
+            "[profile]\nname = Last\npath = C:\\last.exe", big);
+        write_file(path, text);
+    }
+    CHECK(sc_profiles_load(&q, path) == 0 && q.view == SC_VIEW_SMALL);
+    CHECK(q.count == 2 && !strcmp(q.items[0].name, "Good") && !strcmp(q.items[0].path, "C:\\good.exe")
+          && !strcmp(q.items[0].args, "-a") && !strcmp(q.items[1].name, "Last"));   /* no-path, dupe, oversized skipped */
+
+    /* capacity and unwritable target */
+    sc_profiles_init(&ps);
+    for (i = 0; i < SC_MAX_PROFILES; ++i) {
+        snprintf(buf, sizeof(buf), "p%d", i);
+        p = mkprof(buf, "C:\\x.exe", "", "");
+        if (sc_profiles_add(&ps, &p) != i) break;
+    }
+    CHECK(i == SC_MAX_PROFILES && ps.count == SC_MAX_PROFILES);
+    p = mkprof("one-too-many", "C:\\x.exe", "", "");
+    CHECK(sc_profiles_add(&ps, &p) == -1);
+    CHECK(sc_profiles_save(&ps, "/nonexistent_dir/p.conf") == -1);
+    CHECK(sc_profiles_save(&ps, path) == 0 && sc_profiles_load(&q, path) == 0 && q.count == SC_MAX_PROFILES);
+    unlink(path);
+}
+
 static void test_udp_framing(void)
 {
     unsigned char pk[600]; char big[300];
@@ -785,6 +920,7 @@ int main(void)
     test_direct();
     test_ntlm();
     test_config();
+    test_profiles();
     test_socks5();
     test_socks4();
     test_http();
