@@ -133,6 +133,7 @@ int sc_config_load(sc_config *cfg, const char *path)
                 else if (strcmp(key, "log_file")    == 0) { strncpy(cfg->log_file, val, sizeof(cfg->log_file) - 1); }
                 else if (strcmp(key, "timeout_ms")  == 0) cfg->timeout_ms = (int)parse_num(val);
                 else if (strcmp(key, "resolve_dns") == 0) cfg->resolve_dns = (int)parse_num(val);
+                else if (strcmp(key, "udp_hack")    == 0) cfg->udp_hack = (int)parse_num(val);
                 else sc_log(SC_LOG_WARN, "config[main]: unknown key '%s'", key);
                 break;
 
@@ -193,7 +194,8 @@ int sc_config_save(const sc_config *cfg, const char *path)
     fprintf(fp, "log_level   = 0x%X\n", cfg->log_level);
     fprintf(fp, "log_file    = %s\n", cfg->log_file);
     fprintf(fp, "timeout_ms  = %d\n", cfg->timeout_ms);
-    fprintf(fp, "resolve_dns = %d\n\n", cfg->resolve_dns);
+    fprintf(fp, "resolve_dns = %d\n", cfg->resolve_dns);
+    fprintf(fp, "udp_hack    = %d\n\n", cfg->udp_hack);
 
     for (i = 0; i < cfg->chain.count; ++i) {
         const sc_proxy_item *p = &cfg->chain.items[i];

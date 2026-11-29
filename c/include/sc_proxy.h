@@ -46,6 +46,13 @@ typedef struct sc_chain {
     int           count;
 } sc_chain;
 
+/* A network endpoint as carried in SOCKS5 replies: a dotted IPv4 (or textual
+ * IPv6) address, or a domain name. */
+typedef struct sc_endpoint {
+    char     host[SC_MAX_HOST];
+    uint16_t port;             /* host order */
+} sc_endpoint;
+
 /* Reset a chain to empty. */
 void sc_chain_init(sc_chain *chain);
 
@@ -85,6 +92,45 @@ int sc_socks4_connect(sc_socket_t s, const sc_proxy_item *px,
                       const char *dest_host, uint16_t dest_port, int timeout_ms);
 int sc_http_connect(sc_socket_t s, const sc_proxy_item *px,
                     const char *dest_host, uint16_t dest_port, int timeout_ms);
+
+/* ---- SOCKS5 extras (RFC 1928) -----------------------------------------
+ * All of these work on a socket that is already connected to the SOCKS5
+ * server's TCP port. They return 0 on success, -1 on failure. */
+
+/* Method negotiation + user/password auth only (the common first step). */
+int sc_socks5_negotiate(sc_socket_t s, const sc_proxy_item *px, int timeout_ms);
+
+/* BIND, step 1: ask the proxy to listen for one incoming connection from
+ * peer_host:peer_port ("0.0.0.0" / port 0 = any). listen_ep receives the
+ * address the proxy is listening on — tell the remote peer to connect there. */
+int sc_socks5_bind(sc_socket_t s, const sc_proxy_item *px,
+                   const char *peer_host, uint16_t peer_port,
+                   sc_endpoint *listen_ep, int timeout_ms);
+
+/* BIND, step 2: block until the proxy reports the incoming connection.
+ * peer_ep receives the connecting peer's address. After success the socket
+ * carries the peer's data stream. */
+int sc_socks5_bind_wait(sc_socket_t s, sc_endpoint *peer_ep, int timeout_ms);
+
+/* UDP ASSOCIATE: client_host:client_port is where the client will send its
+ * datagrams from ("0.0.0.0" / 0 if unknown). relay receives the proxy's UDP
+ * relay endpoint. The association lives as long as this TCP socket stays open. */
+int sc_socks5_udp_associate(sc_socket_t s, const sc_proxy_item *px,
+                            const char *client_host, uint16_t client_port,
+                            sc_endpoint *relay, int timeout_ms);
+
+/* Protocol version (SC_PROXY_*) of the last in-use hop, or 0 if none. UDP and
+ * BIND are only possible when this is SC_PROXY_SOCKS5. */
+int sc_chain_last_version(const sc_chain *chain);
+
+/* ---- chain helpers for BIND / UDP -------------------------------------
+ * Those commands only make sense on the *last* hop, and must be a SOCKS5
+ * server. This connects s through every earlier hop (each hop is told to
+ * CONNECT to the next hop's server) and stops right before the last hop's own
+ * protocol, leaving the socket connected to the last hop's SOCKS5 port.
+ * *last receives that hop. Fails if the last in-use hop is not SOCKS5. */
+int sc_chain_reach_last_socks5(const sc_chain *chain, sc_socket_t s,
+                               int timeout_ms, const sc_proxy_item **last);
 
 #ifdef __cplusplus
 }

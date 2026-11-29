@@ -39,6 +39,8 @@ LIB_SRC = \
   src/sc_socks4.c \
   src/sc_http.c \
   src/sc_chain.c \
+  src/sc_bind.c \
+  src/sc_udp.c \
   src/sc_config.c \
   src/sc_ntlm.c
 
@@ -68,7 +70,7 @@ MAKENSIS ?= makensis
 VERSION  ?= 0.1.0
 INSTALLER = $(BUILD)/SockCap-Setup-$(VERSION).exe
 
-.PHONY: all clean dll launcher gui installer test
+.PHONY: all clean dll launcher gui installer test wine-test
 all: $(TOOL)
 
 # Regression tests for the portable core (native Linux build only).
@@ -80,6 +82,18 @@ $(TEST): tests/test_core.c $(LIB)
 
 test: $(TEST)
 	$(TEST)
+
+# Runtime smoke test of the Windows layer under Wine (or on Windows). Needs a
+# MinGW build:  make wine-test CROSS=x86_64-w64-mingw32-
+SMOKE = $(BUILD)/win_smoke.exe
+
+$(SMOKE): tests/win_smoke.c
+	@case "$(TAG)" in win) ;; *) echo "error: use  make wine-test CROSS=x86_64-w64-mingw32-"; exit 1;; esac
+	$(CC) $(CFLAGS) $< -o $@ -lws2_32
+
+WINE ?= wine64
+wine-test: $(DLL) $(SMOKE)
+	python3 -I tests/win_smoke.py $(BUILD) --wine $(WINE)
 
 $(BUILD):
 	mkdir -p $(BUILD)

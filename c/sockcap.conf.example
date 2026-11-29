@@ -10,6 +10,9 @@ log_file    =
 timeout_ms  = 10000
 # 0 local, 1 local-then-remote, 2 remote (hostnames sent to the last proxy)
 resolve_dns = 2
+# SOCKS5 UDP ASSOCIATE: 1 = advertise 0.0.0.0:0 instead of our real address
+# (for proxies that sit behind NAT and cannot match the client address).
+udp_hack    = 0
 
 # Each [proxy] block adds one hop; hops are chained top-to-bottom.
 [proxy]

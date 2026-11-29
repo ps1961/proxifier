@@ -58,6 +58,45 @@ inline EAT trampoline.
 | `export_hook.pas` (EAT)          | `win/sc_apihook.*`   | ✅ portable IAT-based equivalent |
 | `ntlmmsgs.pas` + `Encryption.pas`| `src/sc_ntlm.*`      | ✅ NTLMv1 (MD4+DES), verified vs. passlib |
 | `config.dfm` / `Main.dfm` (VCL)  | `win/gui/*`          | ✅ Win32 dialog GUI |
+| `Socks5Proxy.pas` UDP + `proxy32.dpr` send/recv | `src/sc_udp.*`, `win/sc_wshook.c` | ✅ SOCKS5 UDP ASSOCIATE, hooked |
+| `Socks5Proxy.pas` Bind/Accept    | `src/sc_bind.*`      | ✅ SOCKS5 BIND (library API) |
+
+### SOCKS5 UDP and BIND
+
+**UDP ASSOCIATE** (`include/sc_udp.h`). `sc_udp_open()` / `sc_udp_attach()` open
+a TCP control connection to the last hop and associate a UDP socket;
+`sc_udp_sendto()` / `sc_udp_recvfrom()` wrap and unwrap datagrams (RFC 1928 §7,
+IPv4 and domain-name addresses in both directions). The association ends when
+the control connection closes, which `sc_udp_alive()` detects.
+
+In the hooked process (`inject.dll`), when the chain ends in a SOCKS5 server,
+UDP to proxied destinations goes through the relay: `sendto`/`recvfrom`,
+blocking `WSASendTo`/`WSARecvFrom`, and connected UDP (`connect` + `send`/`recv`).
+The application's own socket is the one associated. Names resolved to pseudo
+addresses reach the relay as domain names. `udp_hack = 1` in `[main]` advertises
+`0.0.0.0:0` for proxies behind NAT. If the last hop is not SOCKS5, UDP goes
+direct (a warning is logged once), as in the original.
+
+**BIND** (`include/sc_bind.h`): `sc_bind_open()` makes the last-hop SOCKS5
+server listen for one connection and tells you where (`listen_ep`);
+`sc_bind_accept()` waits for the peer; the control socket then carries its data.
+
+Differences from the original, on purpose:
+- The original unwrapped every relayed datagram assuming a fixed 10-byte header,
+  which broke when the relay answered with a domain address; this parses the
+  header properly. Fragments (`FRAG != 0`, optional in the RFC) are dropped.
+- Datagrams that do not come from the relay (a direct LAN peer) are delivered
+  untouched, and ones from anywhere else are never mistaken for relayed data.
+- The control connection goes through the *whole* chain to the last hop. The UDP
+  datagrams themselves go straight to that hop's relay — UDP cannot be tunnelled
+  through earlier TCP-only hops (the original connected to the last SOCKS5
+  directly, ignoring the chain).
+
+Limits: overlapped `WSASendTo`/`WSARecvFrom` on a proxied UDP socket are refused
+with `WSAEOPNOTSUPP` (failing closed rather than leaking around the proxy);
+`WSASendMsg`/`WSARecvMsg` and `WSASend`/`WSARecv` on UDP sockets are not
+tunnelled. **BIND is a library API only**: as in the original (`force_bind` was
+never enabled), `bind`/`listen`/`accept` in a hooked process are not redirected.
 
 ### GUI
 
@@ -66,7 +105,6 @@ launch a program through it. Build: `make gui CROSS=x86_64-w64-mingw32-`.
 
 ### Not ported (deliberately)
 
-- **SOCKS5 UDP association / BIND** — the TCP CONNECT path is complete.
 - The original's **inline EAT trampoline** with a length-disassembler and the
   **Win9x "cheater mode"** (32-bit, opcode-level) — replaced by the portable
   IAT approach above, which also works on x64.
@@ -85,19 +123,34 @@ you can switch between them without `make clean`.
 ## Tests
 
 ```bash
-make test        # native only; 72 checks, no external network needed
+make test        # native only; 116 checks, no external network needed
 ```
 
 Covers base64 (RFC 4648 vectors), direct/CIDR rules, NTLM (NT response checked
 against an independent implementation), config save/load round-trip, and the
 SOCKS5 (incl. user/pass auth and refusal), SOCKS4/4a and HTTP CONNECT (Basic,
 NTLM, error) handshakes against in-process mock servers, plus a 2-hop chain over
-real loopback TCP. Notable regressions it guards: a CIDR suffix is a prefix
-length (`10.0.0.0/8` covers all of 10.x), and bytes the server sends right after
-an HTTP `200` stay readable (the tunnel is not over-read).
+real loopback TCP. UDP is tested against a live mock relay that also sends
+datagrams a client must drop (foreign source address, fragments); BIND against
+a mock that listens, accepts and refuses at each step. Notable regressions it
+guards: a CIDR suffix is a prefix length (`10.0.0.0/8` covers all of 10.x), and
+bytes the server sends right after an HTTP `200` stay readable (the tunnel is
+not over-read).
 
-The Windows-only layer (`win/`) can only be built here, not run — it needs a
-Windows machine to exercise.
+### Windows layer under Wine
+
+```bash
+make wine-test CROSS=x86_64-w64-mingw32-      # needs wine64 and python3
+```
+
+Runs `tests/win_smoke.exe` with `inject.dll` loaded against mock SOCKS5/HTTP/UDP
+servers on loopback and checks both what the program got and what the proxy
+saw: TCP by name (pseudo-DNS) and by IP, loopback staying direct, UDP
+sendto/recvfrom, named and connected UDP, direct UDP, and a child process
+being captured through the `CreateProcess` hook. Wine is not Windows, so this
+is strong evidence, not proof: run it (`python3 tests/win_smoke.py <dir>`) and
+try the GUI on a real Windows machine before relying on the build. The
+asynchronous `WSAAsyncSelect` path and the GUI are not covered by it.
 
 ## Try it
 
