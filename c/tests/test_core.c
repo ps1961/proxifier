@@ -1,0 +1,502 @@
+/*
+ * test_core.c — regression tests for the portable proxy core.
+ *
+ * Handshake tests run the client code against in-process mock proxy servers
+ * (fork + socketpair / loopback listener), so no external network is needed.
+ * POSIX only (Linux); the Windows-only layer in win/ is not covered here.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "sc_base64.h"
+#include "sc_config.h"
+#include "sc_direct.h"
+#include "sc_log.h"
+#include "sc_net.h"
+#include "sc_ntlm.h"
+#include "sc_proxy.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+static int g_runs, g_fails;
+#define CHECK(c) do { g_runs++; if (!(c)) { g_fails++; \
+    printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+/* ------------------------------------------------------------------ utils */
+
+static int rd(int fd, void *b, size_t n)
+{
+    size_t g = 0;
+    while (g < n) {
+        ssize_t r = recv(fd, (char *)b + g, n - g, 0);
+        if (r <= 0) return -1;
+        g += (size_t)r;
+    }
+    return 0;
+}
+
+static int rd_until_nul(int fd, char *out, size_t cap)
+{
+    size_t i = 0;
+    for (;;) {
+        char c;
+        if (rd(fd, &c, 1)) return -1;
+        if (i + 1 < cap) out[i++] = c;
+        if (c == 0) return 0;
+    }
+}
+
+static void wr(int fd, const void *b, size_t n)
+{
+    if (write(fd, b, n) < 0) { /* peer gone; test will notice */ }
+}
+
+/* Read the marker line the mock writes after a successful handshake. */
+static void read_marker(int fd, char *out, size_t cap)
+{
+    size_t i = 0;
+    while (i + 1 < cap) {
+        char c;
+        if (sc_recv_all(fd, &c, 1, 3000) != 1) break;
+        if (c == '\n') break;
+        out[i++] = c;
+    }
+    out[i] = '\0';
+}
+
+typedef void (*server_fn)(int fd);
+
+static pid_t spawn_pair(server_fn fn, int *client_fd)
+{
+    int sv[2];
+    pid_t pid;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        fn(sv[1]);
+        close(sv[1]);
+        _exit(0);
+    }
+    close(sv[1]);
+    *client_fd = sv[0];
+    return pid;
+}
+
+static void reap(pid_t pid, int fd)
+{
+    close(fd);
+    waitpid(pid, NULL, 0);
+}
+
+static sc_proxy_item make_px(int ver, int auth)
+{
+    sc_proxy_item p;
+    memset(&p, 0, sizeof(p));
+    strcpy(p.server, "127.0.0.1");
+    p.port = 1080; p.version = ver; p.in_use = 1; p.auth = auth;
+    if (auth) { strcpy(p.login, "bob"); strcpy(p.password, "s3cret");
+                strcpy(p.ident, "bob"); }
+    return p;
+}
+
+/* -------------------------------------------------------- mock servers */
+
+static int g_s5_auth, g_s5_refuse;
+
+/* One SOCKS5 server-side handshake; target "host:port" -> target. */
+static int s5_serve(int fd, char *target, size_t cap)
+{
+    unsigned char b[300], hdr[4];
+    char host[260];
+    unsigned port;
+
+    if (rd(fd, b, 3)) return -1;                  /* VER NMETHODS METHOD */
+    b[0] = 5; b[1] = b[2];                        /* echo chosen method  */
+    wr(fd, b, 2);
+    if (b[1] == 2) {
+        unsigned char ul, pl; char u[256], p[256];
+        if (rd(fd, b, 1) || rd(fd, &ul, 1) || rd(fd, u, ul) ||
+            rd(fd, &pl, 1) || rd(fd, p, pl)) return -1;
+        u[ul] = 0; p[pl] = 0;
+        if (strcmp(u, "bob") || strcmp(p, "s3cret")) {
+            wr(fd, "\x01\x01", 2); return -1;
+        }
+        wr(fd, "\x01\x00", 2);
+    }
+    if (rd(fd, hdr, 4)) return -1;
+    if (hdr[3] == 1) {
+        unsigned char ip[4];
+        if (rd(fd, ip, 4)) return -1;
+        snprintf(host, sizeof(host), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    } else {
+        unsigned char l;
+        if (rd(fd, &l, 1) || rd(fd, host, l)) return -1;
+        host[l] = 0;
+    }
+    { unsigned char pn[2];
+      if (rd(fd, pn, 2)) return -1;
+      port = (unsigned)(pn[0] << 8 | pn[1]); }
+    if (g_s5_refuse) {
+        wr(fd, "\x05\x05\x00\x01\0\0\0\0\0\0", 10);
+        return -1;
+    }
+    wr(fd, "\x05\x00\x00\x01\0\0\0\0\0\0", 10);
+    snprintf(target, cap, "%s:%u", host, port);
+    return 0;
+}
+
+static void srv_s5(int fd)
+{
+    char t[300], m[320];
+    if (s5_serve(fd, t, sizeof(t)) == 0) {
+        snprintf(m, sizeof(m), "T:%s\n", t);
+        wr(fd, m, strlen(m));
+    }
+}
+
+static void srv_s4(int fd)
+{
+    unsigned char h[8];
+    char user[64], host[260] = "", m[400];
+    if (rd(fd, h, 8)) return;
+    if (rd_until_nul(fd, user, sizeof(user))) return;
+    if (h[4] == 0 && h[5] == 0 && h[6] == 0 && h[7] != 0)
+        rd_until_nul(fd, host, sizeof(host));
+    else
+        snprintf(host, sizeof(host), "%u.%u.%u.%u", h[4], h[5], h[6], h[7]);
+    wr(fd, "\x00\x5A\0\0\0\0\0\0", 8);
+    snprintf(m, sizeof(m), "T:%s|%s:%u\n", user, host, (unsigned)(h[2] << 8 | h[3]));
+    wr(fd, m, strlen(m));
+}
+
+/* Read an HTTP header block (to CRLFCRLF) byte by byte. */
+static int http_read_req(int fd, char *buf, size_t cap)
+{
+    size_t n = 0;
+    while (n + 1 < cap) {
+        if (rd(fd, buf + n, 1)) return -1;
+        n++; buf[n] = 0;
+        if (n >= 4 && !strcmp(buf + n - 4, "\r\n\r\n")) return 0;
+    }
+    return -1;
+}
+
+static int g_http_mode;   /* 0 plain, 1 basic, 2 refuse, 3 ntlm */
+
+static const unsigned char NTLM_CH[8] =
+    {0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef};
+/* NTLMv1 NT response of "password" for NTLM_CH (cross-checked with passlib). */
+static const unsigned char NTLM_NT_EXPECT[24] = {
+    0xDD,0x54,0x28,0xB0,0x1E,0x86,0xF4,0xDF,0xCA,0xBE,0xAC,0x39,
+    0x49,0x46,0xDB,0xD4,0x3E,0xE8,0x8F,0x79,0x4D,0xD6,0x32,0x55 };
+
+static void srv_http(int fd)
+{
+    char req[4096], line[300], m[400];
+    if (http_read_req(fd, req, sizeof(req))) return;
+    snprintf(line, sizeof(line), "%.*s", (int)strcspn(req, "\r"), req);
+
+    if (g_http_mode == 2) {
+        const char *r = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        wr(fd, r, strlen(r));
+        return;
+    }
+    if (g_http_mode == 1 && !strstr(req, "Proxy-Authorization: Basic Ym9iOnMzY3JldA=="))
+        return;
+
+    if (g_http_mode == 3) {
+        /* step 1: expect type-1, answer 407 + type-2 (with a body to drain) */
+        char *p = strstr(req, "Proxy-Authorization: NTLM ");
+        unsigned char t1[256], t2[40], t3[1024];
+        char b64[200], resp[800];
+        size_t n;
+        if (!p) return;
+        n = sc_base64_decode(p + 26, t1, sizeof(t1));
+        if (n < 8 || memcmp(t1, "NTLMSSP", 8) || t1[8] != 1) return;
+        memset(t2, 0, sizeof(t2)); memcpy(t2, "NTLMSSP", 8); t2[8] = 2;
+        memcpy(t2 + 24, NTLM_CH, 8);
+        sc_base64_encode(t2, sizeof(t2), b64);
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                 "Proxy-Authenticate: NTLM %s\r\n"
+                 "Content-Length: 5\r\n\r\nSORRY", b64);
+        wr(fd, resp, strlen(resp));
+
+        /* step 3: type-3 must carry the right NT response */
+        if (http_read_req(fd, req, sizeof(req))) return;
+        p = strstr(req, "Proxy-Authorization: NTLM ");
+        if (!p) return;
+        n = sc_base64_decode(p + 26, t3, sizeof(t3));
+        if (n < 64 || t3[8] != 3) return;
+        { unsigned off = t3[24] | (t3[25] << 8);
+          if (off + 24 > n || memcmp(t3 + off, NTLM_NT_EXPECT, 24)) return; }
+    }
+
+    /* tunnel data follows the 200 immediately, in the same write */
+    snprintf(m, sizeof(m),
+             "HTTP/1.1 200 Connection established\r\n\r\nHELLO %.*s",
+             (int)strcspn(line + 8, " "), line + 8);
+    wr(fd, m, strlen(m));
+}
+
+/* ------------------------------------------------------------ test groups */
+
+static void test_base64(void)
+{
+    static const struct { const char *plain, *b64; } v[] = {
+        {"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+        {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"} };
+    size_t i;
+    printf("base64\n");
+    for (i = 0; i < sizeof(v) / sizeof(v[0]); ++i) {
+        char enc[64]; unsigned char dec[64];
+        size_t n = sc_base64_encode((const unsigned char *)v[i].plain,
+                                    strlen(v[i].plain), enc);
+        CHECK(n == strlen(v[i].b64) && strcmp(enc, v[i].b64) == 0);
+        n = sc_base64_decode(v[i].b64, dec, sizeof(dec));
+        CHECK(n == strlen(v[i].plain) && memcmp(dec, v[i].plain, n) == 0);
+    }
+    { unsigned char d[2];
+      CHECK(sc_base64_decode("Zm9vYmFy", d, sizeof(d)) == (size_t)-1);   /* overflow */
+      CHECK(sc_base64_decode("Zm9*", d, sizeof(d)) == (size_t)-1); }     /* bad char */
+}
+
+static void test_direct(void)
+{
+    sc_direct d;
+    printf("direct rules\n");
+    sc_direct_init(&d);
+    CHECK(sc_direct_add_addr(&d, "10.0.0.0/8") == 0);
+    CHECK(sc_direct_add_addr(&d, "192.168.1.0/24") == 0);
+    CHECK(sc_direct_add_addr(&d, "172.16.0.0/12") == 0);
+    CHECK(sc_direct_add_addr(&d, "8.8.8.8") == 0);
+    CHECK(sc_direct_add_addr(&d, "bogus") != 0);
+
+#define A(s) inet_addr(s)
+    CHECK(sc_direct_is_addr(&d, A("10.1.2.3")));        /* /8  */
+    CHECK(sc_direct_is_addr(&d, A("10.255.255.255")));
+    CHECK(!sc_direct_is_addr(&d, A("11.0.0.1")));
+    CHECK(sc_direct_is_addr(&d, A("192.168.1.77")));    /* /24 */
+    CHECK(!sc_direct_is_addr(&d, A("192.168.2.1")));
+    CHECK(sc_direct_is_addr(&d, A("172.31.255.1")));    /* /12 */
+    CHECK(!sc_direct_is_addr(&d, A("172.32.0.1")));
+    CHECK(sc_direct_is_addr(&d, A("8.8.8.8")));         /* host */
+    CHECK(!sc_direct_is_addr(&d, A("8.8.8.9")));
+    CHECK(sc_direct_is_addr(&d, A("127.0.0.1")));       /* loopback built in */
+    CHECK(sc_direct_is_addr(&d, 0));
+    CHECK(!sc_direct_is_addr(&d, A("1.1.1.1")));
+
+    sc_direct_add_port(&d, 445);
+    CHECK(sc_direct_is_port(&d, htons(445)));
+    CHECK(!sc_direct_is_port(&d, htons(80)));
+}
+
+static void test_ntlm(void)
+{
+    unsigned char t1[64], t3[512];
+    size_t n;
+    printf("ntlm\n");
+    n = sc_ntlm_type1(t1, sizeof(t1));
+    CHECK(n == 32 && memcmp(t1, "NTLMSSP", 8) == 0 && t1[8] == 1);
+    n = sc_ntlm_type3("DOM", "HOST", "user", "password", NTLM_CH, t3, sizeof(t3));
+    CHECK(n > 64 && t3[8] == 3);
+    { unsigned off = t3[24] | (t3[25] << 8);
+      CHECK(memcmp(t3 + off, NTLM_NT_EXPECT, 24) == 0); }
+    CHECK(sc_ntlm_type3("D", "H", "u", "p", NTLM_CH, t3, 16) == 0);  /* too small */
+}
+
+static void test_config(void)
+{
+    sc_config a, b;
+    sc_proxy_item p;
+    char path[] = "/tmp/sockcap_test_XXXXXX";
+    int fd = mkstemp(path);
+    printf("config round-trip\n");
+    close(fd);
+
+    sc_config_defaults(&a);
+    a.log_level = 0x2E; a.timeout_ms = 4321; a.resolve_dns = 1;
+    p = make_px(SC_PROXY_HTTP, 1); p.ntlm = 1; strcpy(p.domain, "CORP");
+    strcpy(p.server, "proxy.example"); p.port = 3128;
+    sc_chain_add(&a.chain, &p);
+    p = make_px(SC_PROXY_SOCKS5, 0); p.in_use = 0;
+    sc_chain_add(&a.chain, &p);
+    sc_direct_add_addr(&a.direct, "10.0.0.0/8");
+    sc_direct_add_addr(&a.direct, "192.168.5.5");
+    sc_direct_add_addr(&a.direct, "172.16.0.0/12");
+    sc_direct_add_port(&a.direct, 445);
+
+    CHECK(sc_config_save(&a, path) == 0);
+    CHECK(sc_config_load(&b, path) == 0);
+    CHECK(b.log_level == 0x2E && b.timeout_ms == 4321 && b.resolve_dns == 1);
+    CHECK(b.chain.count == 2);
+    CHECK(!strcmp(b.chain.items[0].server, "proxy.example") &&
+          b.chain.items[0].port == 3128 && b.chain.items[0].ntlm == 1 &&
+          !strcmp(b.chain.items[0].domain, "CORP") &&
+          !strcmp(b.chain.items[0].password, "s3cret"));
+    CHECK(b.chain.items[1].in_use == 0);
+    CHECK(b.direct.addr_count == 3 && b.direct.port_count == 1);
+    CHECK(sc_direct_is_addr(&b.direct, inet_addr("10.9.9.9")));
+    CHECK(!sc_direct_is_addr(&b.direct, inet_addr("11.9.9.9")));
+    CHECK(sc_direct_is_addr(&b.direct, inet_addr("192.168.5.5")));
+    CHECK(!sc_direct_is_addr(&b.direct, inet_addr("192.168.5.6")));
+    CHECK(sc_direct_is_addr(&b.direct, inet_addr("172.20.1.1")));
+    unlink(path);
+}
+
+static void test_socks5(void)
+{
+    int fd; pid_t pid; char m[300];
+    sc_proxy_item p;
+    printf("socks5\n");
+
+    g_s5_auth = 0; g_s5_refuse = 0; p = make_px(SC_PROXY_SOCKS5, 0);
+    pid = spawn_pair(srv_s5, &fd);
+    CHECK(sc_socks5_connect(fd, &p, "1.2.3.4", 80, 3000) == 0);
+    read_marker(fd, m, sizeof(m)); CHECK(!strcmp(m, "T:1.2.3.4:80"));
+    reap(pid, fd);
+
+    pid = spawn_pair(srv_s5, &fd);
+    CHECK(sc_socks5_connect(fd, &p, "example.com", 443, 3000) == 0);
+    read_marker(fd, m, sizeof(m)); CHECK(!strcmp(m, "T:example.com:443"));
+    reap(pid, fd);
+
+    p = make_px(SC_PROXY_SOCKS5, 1);                 /* user/pass auth */
+    pid = spawn_pair(srv_s5, &fd);
+    CHECK(sc_socks5_connect(fd, &p, "example.com", 22, 3000) == 0);
+    read_marker(fd, m, sizeof(m)); CHECK(!strcmp(m, "T:example.com:22"));
+    reap(pid, fd);
+
+    strcpy(p.password, "wrong");                     /* bad credentials */
+    pid = spawn_pair(srv_s5, &fd);
+    CHECK(sc_socks5_connect(fd, &p, "example.com", 22, 3000) == -1);
+    reap(pid, fd);
+
+    g_s5_refuse = 1; p = make_px(SC_PROXY_SOCKS5, 0);   /* server refuses */
+    pid = spawn_pair(srv_s5, &fd);
+    CHECK(sc_socks5_connect(fd, &p, "example.com", 80, 3000) == -1);
+    reap(pid, fd);
+    g_s5_refuse = 0;
+}
+
+static void test_socks4(void)
+{
+    int fd; pid_t pid; char m[300];
+    sc_proxy_item p = make_px(SC_PROXY_SOCKS4, 1);
+    printf("socks4/4a\n");
+
+    pid = spawn_pair(srv_s4, &fd);
+    CHECK(sc_socks4_connect(fd, &p, "9.8.7.6", 8080, 3000) == 0);
+    read_marker(fd, m, sizeof(m)); CHECK(!strcmp(m, "T:bob|9.8.7.6:8080"));
+    reap(pid, fd);
+
+    pid = spawn_pair(srv_s4, &fd);                   /* 4a: hostname */
+    CHECK(sc_socks4_connect(fd, &p, "example.org", 25, 3000) == 0);
+    read_marker(fd, m, sizeof(m)); CHECK(!strcmp(m, "T:bob|example.org:25"));
+    reap(pid, fd);
+}
+
+static void test_http(void)
+{
+    int fd; pid_t pid; char m[300];
+    sc_proxy_item p;
+    printf("http connect\n");
+
+    g_http_mode = 0; p = make_px(SC_PROXY_HTTP, 0);
+    pid = spawn_pair(srv_http, &fd);
+    CHECK(sc_http_connect(fd, &p, "example.com", 443, 3000) == 0);
+    /* bytes the server sent right after the 200 must still be readable */
+    memset(m, 0, sizeof(m));
+    CHECK(sc_recv_all(fd, m, 5, 3000) == 5 && !memcmp(m, "HELLO", 5));
+    reap(pid, fd);
+
+    g_http_mode = 1; p = make_px(SC_PROXY_HTTP, 1);  /* Basic auth */
+    pid = spawn_pair(srv_http, &fd);
+    CHECK(sc_http_connect(fd, &p, "example.com", 443, 3000) == 0);
+    reap(pid, fd);
+
+    g_http_mode = 2; p = make_px(SC_PROXY_HTTP, 0);  /* 403 */
+    pid = spawn_pair(srv_http, &fd);
+    CHECK(sc_http_connect(fd, &p, "example.com", 443, 3000) == -1);
+    reap(pid, fd);
+
+    g_http_mode = 3; p = make_px(SC_PROXY_HTTP, 1); p.ntlm = 1;   /* NTLM */
+    strcpy(p.password, "password"); strcpy(p.domain, "DOM");
+    pid = spawn_pair(srv_http, &fd);
+    CHECK(sc_http_connect(fd, &p, "example.com", 443, 3000) == 0);
+    memset(m, 0, sizeof(m));
+    CHECK(sc_recv_all(fd, m, 5, 3000) == 5 && !memcmp(m, "HELLO", 5));
+    reap(pid, fd);
+    g_http_mode = 0;
+}
+
+/* Two-hop chain over a real loopback TCP connection. */
+static void test_chain(void)
+{
+    int ls, port, fd; pid_t pid;
+    struct sockaddr_in sa; socklen_t sl = sizeof(sa);
+    sc_chain ch; sc_proxy_item p; char m[400];
+    printf("chain (2 hops over tcp)\n");
+
+    ls = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(ls, (struct sockaddr *)&sa, sizeof(sa));
+    listen(ls, 1);
+    getsockname(ls, (struct sockaddr *)&sa, &sl);
+    port = ntohs(sa.sin_port);
+
+    g_s5_auth = 0; g_s5_refuse = 0;
+    pid = fork();
+    if (pid == 0) {
+        char t1[300], t2[300], out[700];
+        int c = accept(ls, NULL, NULL);
+        if (s5_serve(c, t1, sizeof(t1)) == 0 && s5_serve(c, t2, sizeof(t2)) == 0) {
+            snprintf(out, sizeof(out), "T:%s;%s\n", t1, t2);
+            wr(c, out, strlen(out));
+        }
+        close(c); _exit(0);
+    }
+
+    sc_chain_init(&ch);
+    p = make_px(SC_PROXY_SOCKS5, 0); p.port = port;               /* hop 1 */
+    sc_chain_add(&ch, &p);
+    p = make_px(SC_PROXY_SOCKS5, 0);                              /* hop 2 */
+    strcpy(p.server, "10.9.9.9"); p.port = 1081;
+    sc_chain_add(&ch, &p);
+
+    fd = sc_chain_connect(&ch, "example.org", 80, 3000);
+    CHECK(fd != SC_INVALID_SOCKET);
+    if (fd != SC_INVALID_SOCKET) {
+        read_marker(fd, m, sizeof(m));
+        CHECK(!strcmp(m, "T:10.9.9.9:1081;example.org:80"));
+        close(fd);
+    }
+    waitpid(pid, NULL, 0);
+    close(ls);
+
+    sc_chain_init(&ch);                                  /* empty chain */
+    CHECK(sc_chain_connect(&ch, "example.org", 80, 500) == SC_INVALID_SOCKET);
+}
+
+int main(void)
+{
+    sc_log_open(NULL, SC_LOG_NONE);
+    sc_net_init();
+
+    test_base64();
+    test_direct();
+    test_ntlm();
+    test_config();
+    test_socks5();
+    test_socks4();
+    test_http();
+    test_chain();
+
+    printf("\n%d checks, %d failed\n", g_runs, g_fails);
+    return g_fails ? 1 : 0;
+}

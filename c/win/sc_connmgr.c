@@ -1,0 +1,174 @@
+/*
+ * sc_connmgr.c — per-socket connection state + async connect worker.
+ * C port of the TProxyItem/TProxyArray role from Proxy.pas.
+ */
+#include "sc_connmgr.h"
+#include "sc_wshook.h"   /* sc_g_cfg */
+#include "sc_proxy.h"
+#include "sc_log.h"
+
+#include <string.h>
+
+#define SC_CONN_MAX 1024
+
+static CRITICAL_SECTION g_cs;
+static sc_conn          g_tab[SC_CONN_MAX];
+static int              g_ready = 0;
+
+void sc_conn_init(void)
+{
+    InitializeCriticalSection(&g_cs);
+    memset(g_tab, 0, sizeof(g_tab));
+    g_ready = 1;
+}
+
+void sc_conn_fini(void)
+{
+    int i;
+    if (!g_ready)
+        return;
+    EnterCriticalSection(&g_cs);
+    for (i = 0; i < SC_CONN_MAX; ++i)
+        if (g_tab[i].in_use && g_tab[i].thread)
+            CloseHandle(g_tab[i].thread);
+    memset(g_tab, 0, sizeof(g_tab));
+    LeaveCriticalSection(&g_cs);
+    DeleteCriticalSection(&g_cs);
+    g_ready = 0;
+}
+
+static sc_conn *find_locked(SOCKET s)
+{
+    int i;
+    for (i = 0; i < SC_CONN_MAX; ++i)
+        if (g_tab[i].in_use && g_tab[i].s == s)
+            return &g_tab[i];
+    return NULL;
+}
+
+sc_conn *sc_conn_add(SOCKET s)
+{
+    sc_conn *c;
+    int i;
+
+    EnterCriticalSection(&g_cs);
+    c = find_locked(s);
+    if (!c) {
+        for (i = 0; i < SC_CONN_MAX; ++i) {
+            if (!g_tab[i].in_use) {
+                memset(&g_tab[i], 0, sizeof(g_tab[i]));
+                g_tab[i].in_use = 1;
+                g_tab[i].s = s;
+                g_tab[i].state = SC_CS_CONNECTING;
+                c = &g_tab[i];
+                break;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    if (!c)
+        sc_log(SC_LOG_WARN, "connmgr: table full");
+    return c;
+}
+
+sc_conn *sc_conn_get(SOCKET s)
+{
+    sc_conn *c;
+    EnterCriticalSection(&g_cs);
+    c = find_locked(s);
+    LeaveCriticalSection(&g_cs);
+    return c;
+}
+
+void sc_conn_del(SOCKET s)
+{
+    sc_conn *c;
+    HANDLE th = NULL;
+
+    EnterCriticalSection(&g_cs);
+    c = find_locked(s);
+    if (c) {
+        th = c->thread;
+        c->in_use = 0;
+        c->thread = NULL;
+    }
+    LeaveCriticalSection(&g_cs);
+
+    /* Wait for any worker outside the lock so it can finish touching state. */
+    if (th) {
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+}
+
+void sc_conn_set_async(SOCKET s, HWND hwnd, UINT msg, long events)
+{
+    sc_conn *c;
+    EnterCriticalSection(&g_cs);
+    c = find_locked(s);
+    if (!c) {
+        /* add inline while holding the lock */
+        int i;
+        for (i = 0; i < SC_CONN_MAX; ++i) {
+            if (!g_tab[i].in_use) {
+                memset(&g_tab[i], 0, sizeof(g_tab[i]));
+                g_tab[i].in_use = 1;
+                g_tab[i].s = s;
+                g_tab[i].state = SC_CS_CONNECTING;
+                c = &g_tab[i];
+                break;
+            }
+        }
+    }
+    if (c) {
+        c->hwnd   = hwnd;
+        c->msg    = msg;
+        c->events = events;
+        if (events & FD_CONNECT)
+            c->async = 1;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+int sc_conn_is_connecting(SOCKET s)
+{
+    sc_conn *c = sc_conn_get(s);
+    return c && c->state == SC_CS_CONNECTING;
+}
+
+static DWORD WINAPI worker(LPVOID arg)
+{
+    sc_conn *c = (sc_conn *)arg;
+    int rc;
+
+    rc = sc_chain_attach(&sc_g_cfg.chain, c->s, c->host, c->port,
+                         sc_g_cfg.timeout_ms);
+
+    InterlockedExchange(&c->state, rc == 0 ? SC_CS_ESTABLISHED : SC_CS_ERROR);
+
+    /* Notify the client window, mirroring TProxyItem.FireEvent. */
+    if (c->async && c->hwnd) {
+        if (rc == 0) {
+            if (c->events & FD_CONNECT)
+                PostMessageA(c->hwnd, c->msg, (WPARAM)c->s, MAKELONG(FD_CONNECT, 0));
+            if (c->events & FD_WRITE)
+                PostMessageA(c->hwnd, c->msg, (WPARAM)c->s, MAKELONG(FD_WRITE, 0));
+        } else {
+            PostMessageA(c->hwnd, c->msg, (WPARAM)c->s,
+                         MAKELONG(FD_CONNECT, WSAECONNREFUSED));
+        }
+    }
+    return 0;
+}
+
+int sc_conn_start_async(sc_conn *c)
+{
+    if (!c)
+        return -1;
+    c->thread = CreateThread(NULL, 0, worker, c, 0, NULL);
+    if (!c->thread) {
+        sc_log(SC_LOG_WARN, "connmgr: CreateThread failed");
+        return -1;
+    }
+    return 0;
+}
