@@ -71,7 +71,7 @@ MAKENSIS ?= makensis
 VERSION  ?= 0.1.0
 INSTALLER = $(BUILD)/SockCap-Setup-$(VERSION).exe
 
-.PHONY: all clean dll launcher gui installer test wine-test wine-gui-test
+.PHONY: all clean dll launcher gui installer test wine-test wine-gui-test wine-installer-test
 all: $(TOOL)
 
 # Regression tests for the portable core (native Linux build only).
@@ -100,6 +100,11 @@ wine-test: $(DLL) $(SMOKE)
 #   make wine-gui-test CROSS=x86_64-w64-mingw32-
 wine-gui-test: $(DLL) $(GUI)
 	python3 -I tests/win_gui_check.py $(BUILD)
+
+# The graphical installer/uninstaller wizard under Wine on a virtual display (needs wine64, Xvfb and mingw):
+#   make wine-installer-test CROSS=x86_64-w64-mingw32-
+wine-installer-test: installer
+	python3 -I tests/win_installer_check.py $(BUILD)
 
 $(BUILD):
 	mkdir -p $(BUILD)
