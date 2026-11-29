@@ -22,6 +22,7 @@ typedef struct sc_config {
     char     log_file[260];    /* "" => stderr               */
     int      timeout_ms;       /* per-handshake IO timeout   */
     int      resolve_dns;      /* 0 local,1 local+remote,2 remote (informational) */
+    int      udp_hack;         /* UDP ASSOCIATE: advertise 0.0.0.0:0 (NAT'd proxies) */
 
     sc_chain  chain;
     sc_direct direct;

@@ -34,6 +34,11 @@ void sc_net_cleanup(void);
 
 void sc_net_close(sc_socket_t s);
 
+/* Strict dotted-quad parse ("a.b.c.d", nothing else). Unlike inet_addr() it
+ * rejects forms like "1" or "0x7f.1", so it can tell a hostname from an IP.
+ * Returns 0 on success and stores the network-order address in *out_addr. */
+int  sc_parse_ipv4(const char *s, uint32_t *out_addr);
+
 /* Resolve host (name or dotted IPv4) to a network-order IPv4 address.
  * Returns 0 on success and stores the address in *out_addr. */
 int sc_resolve_ipv4(const char *host, uint32_t *out_addr);
@@ -60,6 +65,9 @@ int sc_recv_all(sc_socket_t s, void *buf, size_t len, int timeout_ms);
 /* Receive up to len bytes (single logical read with timeout).
  * Returns bytes read, 0 on orderly close, -1 on error/timeout. */
 int sc_recv_some(sc_socket_t s, void *buf, size_t len, int timeout_ms);
+
+/* Monotonic millisecond clock (for deadlines). */
+uint64_t sc_now_ms(void);
 
 /* Format a network-order IPv4 address as "a.b.c.d" into buf. */
 const char *sc_ip_str(uint32_t addr_net, char *buf, size_t buflen);

@@ -13,6 +13,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #  include <ws2tcpip.h>
@@ -76,20 +77,27 @@ static int set_nonblocking(sc_socket_t s, int nonblock)
 #endif
 }
 
+int sc_parse_ipv4(const char *s, uint32_t *out_addr)
+{
+    struct in_addr a;
+    if (!s || !out_addr)
+        return -1;
+    if (inet_pton(AF_INET, s, &a) != 1)
+        return -1;
+    *out_addr = a.s_addr;
+    return 0;
+}
+
 int sc_resolve_ipv4(const char *host, uint32_t *out_addr)
 {
     struct addrinfo hints, *res = NULL;
-    uint32_t a;
 
     if (!host || !out_addr)
         return -1;
 
     /* Fast path for dotted-quad literals. */
-    a = inet_addr(host);
-    if (a != INADDR_NONE) {
-        *out_addr = a;
+    if (sc_parse_ipv4(host, out_addr) == 0)
         return 0;
-    }
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family   = AF_INET;
@@ -174,6 +182,9 @@ int sc_send_all(sc_socket_t s, const void *buf, size_t len, int timeout_ms)
     const char *p = (const char *)buf;
     size_t sent = 0;
 
+    if (s == SC_INVALID_SOCKET)
+        return -1;
+
     while (sent < len) {
         fd_set wfd;
         struct timeval tv;
@@ -207,6 +218,9 @@ int sc_recv_some(sc_socket_t s, void *buf, size_t len, int timeout_ms)
     fd_set rfd, efd;
     struct timeval tv;
     int rc, n;
+
+    if (s == SC_INVALID_SOCKET)
+        return -1;
 
     FD_ZERO(&rfd);
     FD_ZERO(&efd);
@@ -246,6 +260,17 @@ int sc_recv_all(sc_socket_t s, void *buf, size_t len, int timeout_ms)
         got += (size_t)n;
     }
     return (int)got;
+}
+
+uint64_t sc_now_ms(void)
+{
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
 }
 
 const char *sc_ip_str(uint32_t addr_net, char *buf, size_t buflen)

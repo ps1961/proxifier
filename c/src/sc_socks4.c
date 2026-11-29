@@ -29,8 +29,8 @@ int sc_socks4_connect(sc_socket_t s, const sc_proxy_item *px,
     unsigned char rep[8];
     size_t i = 0;
     uint16_t pn = htons(dest_port);
-    uint32_t ip_net = inet_addr(dest_host);
-    int is_name = (ip_net == INADDR_NONE);     /* -> SOCKS4a */
+    uint32_t ip_net = 0;
+    int is_name = (sc_parse_ipv4(dest_host, &ip_net) != 0);   /* -> SOCKS4a */
     const char *user = (px->auth && px->ident[0]) ? px->ident : "";
     size_t ulen = strlen(user);
 

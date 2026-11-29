@@ -6,20 +6,25 @@
  * POSIX only (Linux); the Windows-only layer in win/ is not covered here.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE            /* usleep */
 #include "sc_base64.h"
+#include "sc_bind.h"
 #include "sc_config.h"
 #include "sc_direct.h"
 #include "sc_log.h"
 #include "sc_net.h"
 #include "sc_ntlm.h"
 #include "sc_proxy.h"
+#include "sc_udp.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 static int g_runs, g_fails;
 #define CHECK(c) do { g_runs++; if (!(c)) { g_fails++; \
@@ -107,8 +112,10 @@ static sc_proxy_item make_px(int ver, int auth)
 
 static int g_s5_auth, g_s5_refuse;
 
-/* One SOCKS5 server-side handshake; target "host:port" -> target. */
-static int s5_serve(int fd, char *target, size_t cap)
+/* SOCKS5 server side up to and including the request: negotiates (and checks
+ * user/pass), then parses the request. Does not reply to the request.
+ * "host:port" of the request goes to target, the command to *cmd. */
+static int s5_handshake(int fd, int *cmd, char *target, size_t cap)
 {
     unsigned char b[300], hdr[4];
     char host[260];
@@ -128,6 +135,7 @@ static int s5_serve(int fd, char *target, size_t cap)
         wr(fd, "\x01\x00", 2);
     }
     if (rd(fd, hdr, 4)) return -1;
+    *cmd = hdr[1];
     if (hdr[3] == 1) {
         unsigned char ip[4];
         if (rd(fd, ip, 4)) return -1;
@@ -140,12 +148,20 @@ static int s5_serve(int fd, char *target, size_t cap)
     { unsigned char pn[2];
       if (rd(fd, pn, 2)) return -1;
       port = (unsigned)(pn[0] << 8 | pn[1]); }
+    snprintf(target, cap, "%s:%u", host, port);
+    return 0;
+}
+
+/* A complete CONNECT-only SOCKS5 server-side handshake. */
+static int s5_serve(int fd, char *target, size_t cap)
+{
+    int cmd;
+    if (s5_handshake(fd, &cmd, target, cap)) return -1;
     if (g_s5_refuse) {
         wr(fd, "\x05\x05\x00\x01\0\0\0\0\0\0", 10);
         return -1;
     }
     wr(fd, "\x05\x00\x00\x01\0\0\0\0\0\0", 10);
-    snprintf(target, cap, "%s:%u", host, port);
     return 0;
 }
 
@@ -483,6 +499,283 @@ static void test_chain(void)
     CHECK(sc_chain_connect(&ch, "example.org", 80, 500) == SC_INVALID_SOCKET);
 }
 
+
+/* ------------------------------------------------- UDP / BIND mock servers */
+
+static int listen_ephemeral(int *port)
+{
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa; socklen_t sl = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(ls, (struct sockaddr *)&sa, sizeof(sa));
+    listen(ls, 1);
+    getsockname(ls, (struct sockaddr *)&sa, &sl);
+    *port = ntohs(sa.sin_port);
+    return ls;
+}
+
+static int g_udp_zero_bnd, g_udp_two_hop;
+
+/* A real UDP relay: accepts the control connection, answers UDP ASSOCIATE,
+ * then echoes datagrams back ("ECHO:" + payload) with the destination address
+ * as the source — after first sending two packets a correct client must drop:
+ * one from a foreign address (127.0.0.2) and one with FRAG != 0. */
+static void udp_child(int ls)
+{
+    char t[300], m[320];
+    int cmd, c, us, ev;
+    unsigned char pkt[2048], out[2200], rep[10];
+    struct sockaddr_in a, cli;
+    socklen_t l;
+
+    alarm(15);
+    c = accept(ls, NULL, NULL);
+    if (g_udp_two_hop &&
+        (s5_serve(c, t, sizeof(t)) || strcmp(t, "10.9.9.9:1081"))) _exit(1);
+    if (s5_handshake(c, &cmd, t, sizeof(t)) || cmd != 3) _exit(1);
+
+    us = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(us, (struct sockaddr *)&a, sizeof(a));
+    l = sizeof(a); getsockname(us, (struct sockaddr *)&a, &l);
+
+    ev = socket(AF_INET, SOCK_DGRAM, 0);          /* foreign-source socket */
+    { struct sockaddr_in e = a; e.sin_addr.s_addr = inet_addr("127.0.0.2");
+      e.sin_port = 0; bind(ev, (struct sockaddr *)&e, sizeof(e)); }
+
+    rep[0] = 5; rep[1] = 0; rep[2] = 0; rep[3] = 1;
+    { uint32_t ip = g_udp_zero_bnd ? 0 : htonl(INADDR_LOOPBACK);
+      memcpy(rep + 4, &ip, 4); }
+    memcpy(rep + 8, &a.sin_port, 2);
+    wr(c, rep, 10);
+    snprintf(m, sizeof(m), "A:%s\n", t);          /* what the client advertised */
+    wr(c, m, strlen(m));
+
+    for (;;) {
+        fd_set rf; struct timeval tv = {10, 0};
+        sc_endpoint dst; size_t off; int n; char pay[1500];
+        FD_ZERO(&rf); FD_SET(c, &rf); FD_SET(us, &rf);
+        if (select((c > us ? c : us) + 1, &rf, NULL, NULL, &tv) <= 0) break;
+        if (FD_ISSET(c, &rf)) {
+            char x;
+            if (recv(c, &x, 1, 0) <= 0) break;    /* client closed control */
+        }
+        if (!FD_ISSET(us, &rf)) continue;
+        l = sizeof(cli);
+        n = (int)recvfrom(us, pkt, sizeof(pkt), 0, (struct sockaddr *)&cli, &l);
+        if (n <= 0 || sc_udp_unpack(pkt, (size_t)n, &dst, &off) != 0) continue;
+
+        { size_t k = sc_udp_pack(dst.host, dst.port, "EVIL", 4, out, sizeof(out));
+          sendto(ev, out, k, 0, (struct sockaddr *)&cli, l); }      /* foreign */
+        { size_t k = sc_udp_pack(dst.host, dst.port, "FRAG", 4, out, sizeof(out));
+          out[2] = 1;
+          sendto(us, out, k, 0, (struct sockaddr *)&cli, l); }      /* fragment */
+        { int pl = snprintf(pay, sizeof(pay), "ECHO:%.*s", (int)(n - off), pkt + off);
+          size_t k = sc_udp_pack(dst.host, dst.port, pay, (size_t)pl, out, sizeof(out));
+          sendto(us, out, k, 0, (struct sockaddr *)&cli, l); }      /* real one */
+    }
+    _exit(0);
+}
+
+static int g_bind_refuse1, g_bind_refuse2;
+
+/* SOCKS5 BIND: reply 1 (listening at 0.0.0.0:4321), then, a moment later,
+ * reply 2 (peer 10.1.2.3:5555), a marker with the requested peer, and data. */
+static void bind_child(int ls)
+{
+    char t[300], m[320];
+    int cmd, c;
+
+    alarm(15);
+    c = accept(ls, NULL, NULL);
+    if (s5_handshake(c, &cmd, t, sizeof(t)) || cmd != 2) _exit(1);
+    if (g_bind_refuse1) { wr(c, "\x05\x02\x00\x01\0\0\0\0\0\0", 10); _exit(0); }
+    wr(c, "\x05\x00\x00\x01\0\0\0\0\x10\xE1", 10);                  /* port 4321 */
+    usleep(150 * 1000);
+    if (g_bind_refuse2) { wr(c, "\x05\x05\x00\x01\0\0\0\0\0\0", 10); _exit(0); }
+    wr(c, "\x05\x00\x00\x01\x0A\x01\x02\x03\x15\xB3", 10);          /* 10.1.2.3:5555 */
+    snprintf(m, sizeof(m), "T:%s\nDATA", t);
+    wr(c, m, strlen(m));
+    usleep(200 * 1000);
+    _exit(0);
+}
+
+static pid_t spawn_listener(void (*child)(int), int *port)
+{
+    int ls = listen_ephemeral(port);
+    pid_t pid = fork();
+    if (pid == 0) { child(ls); _exit(0); }
+    close(ls);
+    return pid;
+}
+
+static sc_chain one_hop(int port)
+{
+    sc_chain ch; sc_proxy_item p = make_px(SC_PROXY_SOCKS5, 0);
+    sc_chain_init(&ch); p.port = port; sc_chain_add(&ch, &p);
+    return ch;
+}
+
+/* --------------------------------------------------------- UDP / BIND tests */
+
+static void test_udp_framing(void)
+{
+    unsigned char pk[600]; char big[300];
+    sc_endpoint ep; size_t off, n;
+    printf("udp framing\n");
+
+    n = sc_udp_pack("1.2.3.4", 53, "abc", 3, pk, sizeof(pk));
+    CHECK(n == 10 + 3 && pk[3] == 1 && pk[2] == 0);
+    CHECK(sc_udp_unpack(pk, n, &ep, &off) == 0 && !strcmp(ep.host, "1.2.3.4")
+          && ep.port == 53 && off == 10 && !memcmp(pk + off, "abc", 3));
+
+    n = sc_udp_pack("example.com", 443, "xy", 2, pk, sizeof(pk));
+    CHECK(n == 5 + 11 + 2 + 2 && pk[3] == 3);
+    CHECK(sc_udp_unpack(pk, n, &ep, &off) == 0 && !strcmp(ep.host, "example.com")
+          && ep.port == 443 && !memcmp(pk + off, "xy", 2));
+
+    CHECK(sc_udp_pack("1.2.3.4", 1, "abc", 3, pk, 8) == 0);          /* cap too small */
+    memset(big, 'a', 256); big[256] = 0;
+    CHECK(sc_udp_pack(big, 1, "", 0, pk, sizeof(pk)) == 0);          /* name > 255 */
+    CHECK(sc_udp_pack("", 1, "", 0, pk, sizeof(pk)) == 0);           /* empty host */
+
+    n = sc_udp_pack("1.2.3.4", 53, "abc", 3, pk, sizeof(pk));
+    pk[2] = 1;
+    CHECK(sc_udp_unpack(pk, n, &ep, &off) == -2);                    /* fragment */
+    pk[2] = 0;
+    CHECK(sc_udp_unpack(pk, 5, &ep, &off) == -1);                    /* truncated */
+    CHECK(sc_udp_unpack(pk, 3, &ep, &off) == -1);
+    pk[3] = 9;
+    CHECK(sc_udp_unpack(pk, n, &ep, &off) == -1);                    /* bad ATYP */
+    { unsigned char v6[40] = {0,0,0,4}; v6[19] = 1; v6[20] = 0; v6[21] = 80;
+      CHECK(sc_udp_unpack(v6, 22, &ep, &off) == 0 && !strcmp(ep.host, "::1")
+            && ep.port == 80 && off == 22); }
+}
+
+static void test_udp_session(void)
+{
+    int port; pid_t pid; sc_chain ch; sc_udp u; char m[100], buf[100];
+    sc_endpoint from; struct sockaddr_in la; socklen_t sl = sizeof(la);
+    printf("udp associate session\n");
+
+    g_udp_zero_bnd = 0; g_udp_two_hop = 0;
+    pid = spawn_listener(udp_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_udp_open(&ch, 0, &u, 3000) == 0);
+    read_marker(u.ctrl, m, sizeof(m));
+    getsockname(u.udp, (struct sockaddr *)&la, &sl);
+    { char want[64];
+      snprintf(want, sizeof(want), "A:127.0.0.1:%u", ntohs(la.sin_port));
+      CHECK(!strcmp(m, want)); }                  /* advertised our real addr */
+
+    CHECK(sc_udp_alive(&u));
+    CHECK(sc_udp_sendto(&u, "8.8.8.8", 53, "hello", 5) == 5);
+    memset(buf, 0, sizeof(buf));
+    CHECK(sc_udp_recvfrom(&u, &from, buf, sizeof(buf), 3000) == 10
+          && !memcmp(buf, "ECHO:hello", 10)    /* EVIL and FRAG were dropped */
+          && !strcmp(from.host, "8.8.8.8") && from.port == 53);
+
+    CHECK(sc_udp_sendto(&u, "example.com", 123, "ntp", 3) == 3);   /* domain dest */
+    memset(buf, 0, sizeof(buf));
+    CHECK(sc_udp_recvfrom(&u, &from, buf, sizeof(buf), 3000) == 8
+          && !memcmp(buf, "ECHO:ntp", 8)
+          && !strcmp(from.host, "example.com") && from.port == 123);
+
+    CHECK(sc_udp_recvfrom(&u, &from, buf, sizeof(buf), 200) == 0);  /* timeout */
+
+    CHECK(sc_udp_sendto(&u, "8.8.8.8", 53, "truncate-me", 11) == 11);
+    CHECK(sc_udp_recvfrom(&u, &from, buf, 4, 3000) == 4              /* cap respected */
+          && !memcmp(buf, "ECHO", 4));
+    sc_udp_close(&u);
+    waitpid(pid, NULL, 0);
+
+    /* "UDP hack": advertise 0.0.0.0:0; relay answers 0.0.0.0 -> use server addr */
+    g_udp_zero_bnd = 1;
+    pid = spawn_listener(udp_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_udp_open(&ch, 1, &u, 3000) == 0);
+    read_marker(u.ctrl, m, sizeof(m));
+    CHECK(!strcmp(m, "A:0.0.0.0:0"));
+    CHECK(sc_udp_sendto(&u, "1.1.1.1", 9, "x", 1) == 1);
+    CHECK(sc_udp_recvfrom(&u, &from, buf, sizeof(buf), 3000) == 6);
+    sc_udp_close(&u);
+    waitpid(pid, NULL, 0);
+    g_udp_zero_bnd = 0;
+
+    /* control connection reaches the SOCKS5 relay through an earlier hop */
+    g_udp_two_hop = 1;
+    pid = spawn_listener(udp_child, &port);
+    { sc_proxy_item p;
+      sc_chain_init(&ch);
+      p = make_px(SC_PROXY_SOCKS5, 0); p.port = port; sc_chain_add(&ch, &p);
+      p = make_px(SC_PROXY_SOCKS5, 0); strcpy(p.server, "10.9.9.9"); p.port = 1081;
+      sc_chain_add(&ch, &p); }
+    CHECK(sc_udp_open(&ch, 0, &u, 3000) == 0);
+    CHECK(sc_udp_sendto(&u, "8.8.4.4", 53, "hop", 3) == 3);
+    CHECK(sc_udp_recvfrom(&u, &from, buf, sizeof(buf), 3000) == 8);
+    sc_udp_close(&u);
+    waitpid(pid, NULL, 0);
+    g_udp_two_hop = 0;
+
+    /* association dies with the control connection */
+    pid = spawn_listener(udp_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_udp_open(&ch, 0, &u, 3000) == 0);
+    kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+    usleep(100 * 1000);
+    CHECK(!sc_udp_alive(&u));
+    CHECK(sc_udp_sendto(&u, "8.8.8.8", 53, "x", 1) == -1);
+    sc_udp_close(&u);
+
+    /* last hop must be SOCKS5 */
+    { sc_proxy_item p = make_px(SC_PROXY_HTTP, 0);
+      sc_chain_init(&ch); p.port = 1; sc_chain_add(&ch, &p);
+      CHECK(sc_udp_open(&ch, 0, &u, 500) == -1); }
+}
+
+static void test_bind(void)
+{
+    int port; pid_t pid; sc_chain ch; sc_bind b; sc_endpoint peer; char m[100];
+    char buf[8] = {0};
+    printf("socks5 bind\n");
+
+    g_bind_refuse1 = g_bind_refuse2 = 0;
+    pid = spawn_listener(bind_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_bind_open(&ch, "9.9.9.9", 2222, &b, 3000) == 0);
+    CHECK(!strcmp(b.listen_ep.host, "127.0.0.1") && b.listen_ep.port == 4321);
+    CHECK(!b.accepted && sc_bind_accept(&b, &peer, 3000) == 0 && b.accepted);
+    CHECK(!strcmp(peer.host, "10.1.2.3") && peer.port == 5555);
+    read_marker(b.ctrl, m, sizeof(m));
+    CHECK(!strcmp(m, "T:9.9.9.9:2222"));             /* server saw our peer */
+    CHECK(sc_recv_all(b.ctrl, buf, 4, 3000) == 4 && !memcmp(buf, "DATA", 4));
+    CHECK(sc_bind_accept(&b, &peer, 100) == -1);     /* only once */
+    sc_bind_close(&b);
+    waitpid(pid, NULL, 0);
+
+    g_bind_refuse1 = 1;                              /* proxy refuses to listen */
+    pid = spawn_listener(bind_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_bind_open(&ch, "9.9.9.9", 2222, &b, 3000) == -1);
+    waitpid(pid, NULL, 0);
+    g_bind_refuse1 = 0;
+
+    g_bind_refuse2 = 1;                              /* incoming conn fails */
+    pid = spawn_listener(bind_child, &port);
+    ch = one_hop(port);
+    CHECK(sc_bind_open(&ch, "9.9.9.9", 2222, &b, 3000) == 0);
+    CHECK(sc_bind_accept(&b, &peer, 3000) == -1);
+    sc_bind_close(&b);
+    waitpid(pid, NULL, 0);
+    g_bind_refuse2 = 0;
+
+    { sc_proxy_item p = make_px(SC_PROXY_SOCKS4, 0);  /* last hop not SOCKS5 */
+      sc_chain_init(&ch); p.port = 1; sc_chain_add(&ch, &p);
+      CHECK(sc_bind_open(&ch, "9.9.9.9", 2222, &b, 500) == -1); }
+}
+
 int main(void)
 {
     sc_log_open(NULL, SC_LOG_NONE);
@@ -496,6 +789,9 @@ int main(void)
     test_socks4();
     test_http();
     test_chain();
+    test_udp_framing();
+    test_udp_session();
+    test_bind();
 
     printf("\n%d checks, %d failed\n", g_runs, g_fails);
     return g_fails ? 1 : 0;
